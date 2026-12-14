@@ -68,7 +68,13 @@ export default function Relatorios() {
   const carregarDados = async () => {
     setLoading(true)
     try {
-      const { data: vData } = await supabase.from('vendas').select('*, clientes(id, nome, telefone, saldo_cashback)').order('created_at', { ascending: false })
+      // Ignora vendas canceladas/estornadas diretamente na consulta
+      const { data: vData } = await supabase
+        .from('vendas')
+        .select('*, clientes(id, nome, telefone, saldo_cashback)')
+        .neq('status', 'cancelada')
+        .order('created_at', { ascending: false })
+
       const { data: pData } = await supabase.from('produtos').select('*').order('nome')
       const { data: cData } = await supabase.from('clientes').select('*').order('nome')
       const { data: crData } = await supabase.from('contas_a_receber').select('*, clientes(id, nome, telefone)')
@@ -131,9 +137,10 @@ export default function Relatorios() {
     new Set(produtos.map(p => (p.categoria || 'Geral').trim()).filter(Boolean))
   ).sort()
 
-  const vendasNoPeriodo = vendas.filter(v => estaNoPeriodo(v.created_at))
+  // Garante apenas vendas ativas no período
+  const vendasNoPeriodo = vendas.filter(v => v.status !== 'cancelada' && estaNoPeriodo(v.created_at))
 
-  // 1. Processamento DRE
+  // 1. Processamento DRE (Considerando valores líquidos reais pagos)
   let receitaTotal = 0
   let custoTotal = 0
   let qtdItensTotal = 0
@@ -141,24 +148,40 @@ export default function Relatorios() {
 
   vendasNoPeriodo.forEach(v => {
     const itens = Array.isArray(v.itens) ? v.itens : []
+    const totalLiquidoVenda = Number(v.total || 0)
+
+    // Soma dos subtotais dos itens (já com desconto individual de item aplicado)
+    const somaSubtotaisItens = itens.reduce((acc, item) => {
+      const qtd = Number(item.quantidade || 1)
+      const precoUnit = Number(item.preco || 0)
+      const descItem = Number(item.desconto || 0)
+      const sub = item.subtotal !== undefined ? Number(item.subtotal) : Math.max(0, (qtd * precoUnit) - descItem)
+      return acc + sub
+    }, 0)
+
+    // Fator de proporção caso tenha havido desconto global ou abatimento de cashback na venda
+    const fatorProporcionalLiquido = somaSubtotaisItens > 0 ? (totalLiquidoVenda / somaSubtotaisItens) : 1
+
     itens.forEach(item => {
       const catItem = mapaCategoriasProdutos[item.produtoId] || 'Geral'
       const qtd = Number(item.quantidade || 1)
       const precoUnit = Number(item.preco || 0)
       const custoUnit = Number(item.preco_custo || 0)
+      const descItem = Number(item.desconto || 0)
 
-      const subtotalItem = qtd * precoUnit
+      const subtotalItemComDesc = item.subtotal !== undefined ? Number(item.subtotal) : Math.max(0, (qtd * precoUnit) - descItem)
+      const valorLiquidoItem = subtotalItemComDesc * fatorProporcionalLiquido
       const custoTotalItem = qtd * custoUnit
 
       if (!desempenhoPorCategoria[catItem]) {
         desempenhoPorCategoria[catItem] = { categoria: catItem, faturamento: 0, custo: 0, qtdPecas: 0 }
       }
-      desempenhoPorCategoria[catItem].faturamento += subtotalItem
+      desempenhoPorCategoria[catItem].faturamento += valorLiquidoItem
       desempenhoPorCategoria[catItem].custo += custoTotalItem
       desempenhoPorCategoria[catItem].qtdPecas += qtd
 
       if (categoriaFiltro === 'todas' || catItem.toLowerCase() === categoriaFiltro.toLowerCase()) {
-        receitaTotal += subtotalItem
+        receitaTotal += valorLiquidoItem
         custoTotal += custoTotalItem
         qtdItensTotal += qtd
       }
@@ -174,6 +197,15 @@ export default function Relatorios() {
   const mapaProdutos = {}
   vendasNoPeriodo.forEach(v => {
     const itens = Array.isArray(v.itens) ? v.itens : []
+    const totalLiquidoVenda = Number(v.total || 0)
+    const somaSubtotaisItens = itens.reduce((acc, item) => {
+      const qtd = Number(item.quantidade || 1)
+      const precoUnit = Number(item.preco || 0)
+      const descItem = Number(item.desconto || 0)
+      return acc + (item.subtotal !== undefined ? Number(item.subtotal) : Math.max(0, (qtd * precoUnit) - descItem))
+    }, 0)
+    const fatorProporcional = somaSubtotaisItens > 0 ? (totalLiquidoVenda / somaSubtotaisItens) : 1
+
     itens.forEach(item => {
       const catItem = mapaCategoriasProdutos[item.produtoId] || 'Geral'
       if (categoriaFiltro !== 'todas' && catItem.toLowerCase() !== categoriaFiltro.toLowerCase()) return
@@ -184,8 +216,11 @@ export default function Relatorios() {
       }
       const qtd = Number(item.quantidade || 1)
       const preco = Number(item.preco || 0)
+      const descItem = Number(item.desconto || 0)
+      const subItem = item.subtotal !== undefined ? Number(item.subtotal) : Math.max(0, (qtd * preco) - descItem)
+
       mapaProdutos[idProd].qtd += qtd
-      mapaProdutos[idProd].faturamento += (qtd * preco)
+      mapaProdutos[idProd].faturamento += (subItem * fatorProporcional)
     })
   })
   const rankingProdutos = Object.values(mapaProdutos).sort((a, b) => b.faturamento - a.faturamento).slice(0, 8)
@@ -200,6 +235,7 @@ export default function Relatorios() {
     if (categoriaFiltro !== 'todas' && (p.categoria || 'Geral').toLowerCase() !== categoriaFiltro.toLowerCase()) return null
 
     const ultimaVenda = vendas.find(v => {
+      if (v.status === 'cancelada') return false
       const itens = Array.isArray(v.itens) ? v.itens : []
       return itens.some(i => i.produtoId === p.id)
     })
@@ -232,7 +268,7 @@ export default function Relatorios() {
   const clientesInativosComSaldo = clientes.filter(c => {
     const saldo = Number(c.saldo_cashback || 0)
     if (saldo <= 0.5) return false
-    const ultimaVenda = vendas.find(v => v.cliente_id === c.id)
+    const ultimaVenda = vendas.find(v => v.status !== 'cancelada' && v.cliente_id === c.id)
     if (!ultimaVenda) return true
     return new Date(ultimaVenda.created_at) < dataLimiteParado
   })
@@ -240,7 +276,7 @@ export default function Relatorios() {
   // 5. PROCESSAMENTO DO EXTRATO UNIFICADO (FLUXO DE CAIXA REAL)
   const lancamentosExtrato = []
 
-  // A) Vendas à vista / balcão (desconsiderando o que foi lançado a prazo 100% no crediário)
+  // A) Vendas à vista / balcão (desconsiderando vendas canceladas e parcelas a prazo)
   vendasNoPeriodo.forEach(v => {
     const clienteNome = v.clientes?.nome || 'Cliente Avulso'
 
