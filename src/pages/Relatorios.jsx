@@ -68,19 +68,20 @@ export default function Relatorios() {
   const carregarDados = async () => {
     setLoading(true)
     try {
-      // Ignora vendas canceladas/estornadas diretamente na consulta
-      const { data: vData } = await supabase
+      const { data: vData, error: vErr } = await supabase
         .from('vendas')
         .select('*, clientes(id, nome, telefone, saldo_cashback)')
-        .neq('status', 'cancelada')
         .order('created_at', { ascending: false })
+
+      if (vErr) throw vErr
 
       const { data: pData } = await supabase.from('produtos').select('*').order('nome')
       const { data: cData } = await supabase.from('clientes').select('*').order('nome')
       const { data: crData } = await supabase.from('contas_a_receber').select('*, clientes(id, nome, telefone)')
       const { data: cfgData } = await supabase.from('configuracoes').select('*')
 
-      if (vData) setVendas(vData)
+      // Filtra vendas canceladas no JavaScript para não descartar vendas com status NULL
+      if (vData) setVendas(vData.filter(v => v.status !== 'cancelada'))
       if (pData) setProdutos(pData)
       if (cData) setClientes(cData)
       if (crData) setContasReceber(crData)
@@ -137,7 +138,6 @@ export default function Relatorios() {
     new Set(produtos.map(p => (p.categoria || 'Geral').trim()).filter(Boolean))
   ).sort()
 
-  // Garante apenas vendas ativas no período
   const vendasNoPeriodo = vendas.filter(v => v.status !== 'cancelada' && estaNoPeriodo(v.created_at))
 
   // 1. Processamento DRE (Considerando valores líquidos reais pagos)
@@ -150,7 +150,6 @@ export default function Relatorios() {
     const itens = Array.isArray(v.itens) ? v.itens : []
     const totalLiquidoVenda = Number(v.total || 0)
 
-    // Soma dos subtotais dos itens (já com desconto individual de item aplicado)
     const somaSubtotaisItens = itens.reduce((acc, item) => {
       const qtd = Number(item.quantidade || 1)
       const precoUnit = Number(item.preco || 0)
@@ -159,7 +158,6 @@ export default function Relatorios() {
       return acc + sub
     }, 0)
 
-    // Fator de proporção caso tenha havido desconto global ou abatimento de cashback na venda
     const fatorProporcionalLiquido = somaSubtotaisItens > 0 ? (totalLiquidoVenda / somaSubtotaisItens) : 1
 
     itens.forEach(item => {
@@ -276,7 +274,6 @@ export default function Relatorios() {
   // 5. PROCESSAMENTO DO EXTRATO UNIFICADO (FLUXO DE CAIXA REAL)
   const lancamentosExtrato = []
 
-  // A) Vendas à vista / balcão (desconsiderando vendas canceladas e parcelas a prazo)
   vendasNoPeriodo.forEach(v => {
     const clienteNome = v.clientes?.nome || 'Cliente Avulso'
 
@@ -307,7 +304,6 @@ export default function Relatorios() {
     }
   })
 
-  // B) Recebimentos de Crediário (Histórico de quitações no período)
   contasReceber.forEach(conta => {
     const hist = Array.isArray(conta.historico_pagamentos) ? conta.historico_pagamentos : []
     hist.forEach(h => {
@@ -325,16 +321,13 @@ export default function Relatorios() {
     })
   })
 
-  // Ordena os lançamentos por data decrescente
   lancamentosExtrato.sort((a, b) => new Date(b.dataHora) - new Date(a.dataHora))
 
-  // Filtra por forma se selecionada no extrato
   const extratoFiltrado = lancamentosExtrato.filter(l => {
     if (filtroFormaExtrato === 'todas') return true
     return l.forma.toLowerCase().includes(filtroFormaExtrato.toLowerCase())
   })
 
-  // Totais do Extrato de Caixa
   const totalEntradaCaixa = extratoFiltrado.reduce((s, l) => s + l.valor, 0)
   const totalDinheiroCaixa = extratoFiltrado.filter(l => l.forma.includes('DINHEIRO')).reduce((s, l) => s + l.valor, 0)
   const totalPixCaixa = extratoFiltrado.filter(l => l.forma.includes('PIX')).reduce((s, l) => s + l.valor, 0)
